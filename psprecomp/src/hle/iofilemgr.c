@@ -136,7 +136,8 @@ int psp_io_set_disc_iso(const char *iso_path) {
         return -1;
     }
     g_use_iso_mount = 1;
-    const psp_iso_entry *bg = psp_iso_find("/PSP_GAME/USRDIR/INSTALL_BG.BN");
+    const psp_iso_entry *bg = psp_iso_find("/PSP_GAME/USRDIR/HIYAMA/INSTALL_BG.BN");
+    if (!bg) bg = psp_iso_find("/PSP_GAME/USRDIR/INSTALL_BG.BN");
     if (bg && !bg->is_dir) {
         g_install_bg_lba = bg->lba;
     }

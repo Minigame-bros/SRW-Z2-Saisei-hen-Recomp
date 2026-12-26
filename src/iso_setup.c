@@ -15,17 +15,25 @@
 #  include <shellapi.h>
 #endif
 
-/* Verified SHA-1 hashes of decrypted ULJS00460 EBOOT.BIN (ELF) and encrypted
- * ~PSP EBOOT.BIN inside the ISO matching the recompiled C corpus. */
-static const char *const k_expected_elf_sha1[] = {
-    "206903D2ECAF847F686877B5D4ABE229B9DCA307", /* ULJS00460 English v0.8 (ELF) */
-    NULL
-};
+/* Verified (ISO EBOOT ~PSP, Decrypted ELF) pairs compatible with srwz2_pc.exe. */
+typedef struct {
+    const char *label;
+    const char *iso_eboot_sha1;
+    const char *elf_sha1;
+} srwz2_known_version;
 
-static const char *const k_expected_iso_eboot_sha1[] = {
-    "61EFFFDECFDBB25EB53F8E5CAF25D3F3118341E1", /* ULJS00460 English v0.8 (~PSP in ISO) */
-    "206903D2ECAF847F686877B5D4ABE229B9DCA307", /* ULJS00460 English v0.8 (decrypted ELF in ISO) */
-    NULL
+static const srwz2_known_version k_known_versions[] = {
+    {
+        "English v0.8",
+        "61EFFFDECFDBB25EB53F8E5CAF25D3F3118341E1",
+        "206903D2ECAF847F686877B5D4ABE229B9DCA307"
+    },
+    {
+        "Japan Original (ULJS00460)",
+        "FA09A0ACA10134886FA625D338239D75871FF1ED",
+        "1D42135E2B0C41BE4A0F1139B37F8E6A2CC7E293"
+    },
+    { NULL, NULL, NULL }
 };
 
 static void bytes_to_hex_upper(const uint8_t *in, size_t len, char *out) {
@@ -37,18 +45,23 @@ static void bytes_to_hex_upper(const uint8_t *in, size_t len, char *out) {
     out[len * 2] = '\0';
 }
 
-static int is_expected_sha1(const char *hex) {
-    for (int i = 0; k_expected_elf_sha1[i]; i++) {
-        if (_stricmp(hex, k_expected_elf_sha1[i]) == 0) return 1;
+static int find_version_by_iso_sha1(const char *hex) {
+    for (int i = 0; k_known_versions[i].label; i++) {
+        if (_stricmp(hex, k_known_versions[i].iso_eboot_sha1) == 0 ||
+            _stricmp(hex, k_known_versions[i].elf_sha1) == 0) {
+            return i;
+        }
     }
-    return 0;
+    return -1;
 }
 
-static int is_expected_iso_eboot_sha1(const char *hex) {
-    for (int i = 0; k_expected_iso_eboot_sha1[i]; i++) {
-        if (_stricmp(hex, k_expected_iso_eboot_sha1[i]) == 0) return 1;
+static int find_version_by_elf_sha1(const char *hex) {
+    for (int i = 0; k_known_versions[i].label; i++) {
+        if (_stricmp(hex, k_known_versions[i].elf_sha1) == 0) {
+            return i;
+        }
     }
-    return 0;
+    return -1;
 }
 
 static int read_host_file_all(const char *path, uint8_t **out_buf, size_t *out_size) {
@@ -173,12 +186,12 @@ int srwz2_validate_iso(const char *iso_path, const char *eboot_path,
         return -1;
     }
 
-    /* Check ISO's own EBOOT.BIN hash to catch JP vs EN ISO mismatch early */
+    /* Identify ISO version by its own EBOOT.BIN SHA-1 */
     uint8_t iso_digest[SHA1_DIGEST_SIZE];
     char iso_eboot_hex[41];
     sha1(iso_eboot, iso_eboot_sz, iso_digest);
     bytes_to_hex_upper(iso_digest, SHA1_DIGEST_SIZE, iso_eboot_hex);
-    int iso_ver_matched = is_expected_iso_eboot_sha1(iso_eboot_hex);
+    int iso_ver = find_version_by_iso_sha1(iso_eboot_hex);
 
     if (memcmp(iso_eboot, "\x7F""ELF", 4) == 0) {
         out->elf_buf = iso_eboot;
@@ -219,38 +232,41 @@ int srwz2_validate_iso(const char *iso_path, const char *eboot_path,
         snprintf(out->eboot_path, sizeof out->eboot_path, "%s", resolved_eboot);
     }
 
-    /* 3. SHA-1 Verification */
+    /* 3. SHA-1 Verification (supports both English v0.8 and Japan Original pairs) */
     uint8_t digest[SHA1_DIGEST_SIZE];
     sha1(out->elf_buf, out->elf_size, digest);
     bytes_to_hex_upper(digest, SHA1_DIGEST_SIZE, out->sha1_hex);
-    out->hash_matched = is_expected_sha1(out->sha1_hex);
+    int elf_ver = find_version_by_elf_sha1(out->sha1_hex);
+    out->hash_matched = (iso_ver >= 0 && elf_ver == iso_ver);
 
-    if (out->hash_matched && iso_ver_matched) {
+    if (out->hash_matched) {
         snprintf(status_msg, status_cap,
                  "[OK] Game: %s (%s)\r\n"
-                 "[OK] ISO Version: English v0.8 Verified\r\n"
+                 "[OK] Version: %s Verified\r\n"
                  "[OK] EBOOT ELF: %s\r\n"
-                 "[OK] SHA-1 Verified: %s\r\n"
+                 "[OK] SHA-1: %s\r\n"
                  "Ready to launch!",
                  out->disc_id, out->title[0] ? out->title : "SRW Z2 Saisei-hen",
+                 k_known_versions[iso_ver].label,
                  out->eboot_from_iso ? "Loaded directly from ISO" : "External decrypted ELF",
                  out->sha1_hex);
-    } else if (!iso_ver_matched) {
+    } else if (iso_ver >= 0 && elf_ver >= 0 && iso_ver != elf_ver) {
         snprintf(status_msg, status_cap,
-                 "[WARNING] ISO Version Mismatch! (%s)\r\n"
-                 "  ISO EBOOT SHA-1: %s\r\n"
-                 "  This build is compiled for English v0.8 ISO.\r\n"
-                 "  Using Japan original ISO will likely hang or crash.",
-                 out->disc_id, iso_eboot_hex);
+                 "[WARNING] ISO & EBOOT Version Mismatch!\r\n"
+                 "  ISO:   %s\r\n"
+                 "  EBOOT: %s\r\n"
+                 "Please pair Japan ISO with Japan EBOOT, or English v0.8 ISO with English v0.8 EBOOT.",
+                 k_known_versions[iso_ver].label,
+                 k_known_versions[elf_ver].label);
     } else {
         snprintf(status_msg, status_cap,
                  "[OK] Game: %s (%s)\r\n"
-                 "[WARNING] EBOOT SHA-1 mismatch!\r\n"
-                 "  Found:    %s\r\n"
-                 "  Expected: %s\r\n"
-                 "Different ISO version (JP vs EN) may crash. Proceed at your own risk.",
+                 "[WARNING] Unrecognized ISO/EBOOT SHA-1:\r\n"
+                 "  ISO EBOOT: %s\r\n"
+                 "  ELF:       %s\r\n"
+                 "Proceed at your own risk.",
                  out->disc_id, out->title[0] ? out->title : "SRW Z2 Saisei-hen",
-                 out->sha1_hex, k_expected_elf_sha1[0]);
+                 iso_eboot_hex, out->sha1_hex);
     }
     return 0;
 }

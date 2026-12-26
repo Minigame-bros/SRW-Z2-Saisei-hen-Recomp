@@ -4,6 +4,7 @@
 extern "C" {
 #include "psprecomp/config.h"
 #include "psprecomp/hle.h"
+#include "psprecomp/iso_fs.h"
 #include "psprecomp/render.h"
 #include "psprecomp/sandbox.h"
 #include "psprecomp/text_hook.h"
@@ -866,6 +867,213 @@ static ID3D11ShaderResourceView *load_png_srv(const char *path,
     return srv;
 }
 
+static ID3D11ShaderResourceView *load_png_srv_from_iso(const char *iso_file_path,
+                                                       int *out_w, int *out_h) {
+    if (!g_dev || !iso_file_path || !iso_file_path[0] || !psp_iso_is_mounted())
+        return nullptr;
+
+    uint8_t *buf = nullptr;
+    size_t len = 0;
+    if (psp_iso_read_file(iso_file_path, &buf, &len) != 0 || !buf || len < 16) {
+        free(buf);
+        return nullptr;
+    }
+
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool did_co_init = SUCCEEDED(co_hr);
+
+    IWICImagingFactory *factory = nullptr;
+    IWICStream *stream = nullptr;
+    IWICBitmapDecoder *decoder = nullptr;
+    IWICBitmapFrameDecode *frame = nullptr;
+    IWICFormatConverter *conv = nullptr;
+    ID3D11Texture2D *tex = nullptr;
+    ID3D11ShaderResourceView *srv = nullptr;
+
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                  CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromMemory(buf, (DWORD)len);
+    if (SUCCEEDED(hr)) {
+        hr = factory->CreateDecoderFromStream(
+            stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder);
+    }
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
+    if (SUCCEEDED(hr)) hr = factory->CreateFormatConverter(&conv);
+    if (SUCCEEDED(hr)) {
+        hr = conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA,
+                              WICBitmapDitherTypeNone, nullptr, 0.0,
+                              WICBitmapPaletteTypeCustom);
+    }
+
+    UINT w = 0, h = 0;
+    if (SUCCEEDED(hr)) hr = conv->GetSize(&w, &h);
+    if (SUCCEEDED(hr) && w > 0 && h > 0 && w <= 1024 && h <= 1024) {
+        std::vector<uint8_t> rgba((size_t)w * h * 4u);
+        hr = conv->CopyPixels(nullptr, w * 4u, (UINT)rgba.size(), rgba.data());
+        if (SUCCEEDED(hr)) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = w;
+            td.Height = h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_IMMUTABLE;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+            D3D11_SUBRESOURCE_DATA sd{};
+            sd.pSysMem = rgba.data();
+            sd.SysMemPitch = w * 4u;
+
+            if (SUCCEEDED(g_dev->CreateTexture2D(&td, &sd, &tex))) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+                srvd.Format = td.Format;
+                srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                srvd.Texture2D.MipLevels = 1;
+                if (SUCCEEDED(g_dev->CreateShaderResourceView(tex, &srvd, &srv))) {
+                    if (out_w) *out_w = (int)w;
+                    if (out_h) *out_h = (int)h;
+                }
+            }
+        }
+    }
+
+    if (tex) tex->Release();
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (stream) stream->Release();
+    if (factory) factory->Release();
+    if (did_co_init) CoUninitialize();
+    free(buf);
+    return srv;
+}
+
+static uint32_t bpz_read_varint(const uint8_t *src, size_t &pos, size_t end) {
+    uint32_t v = 0;
+    while (pos < end) {
+        uint8_t b = src[pos++];
+        v = (v << 7) | b;
+        if (v & 1u) break;
+    }
+    return v >> 1;
+}
+
+/* Decompress Banpresto SRW Z2 LZSS (0x088292CC) and unswizzle 480x272 RGBA8888
+ * directly from /PSP_GAME/USRDIR/HIYAMA/INSTALL_BG.BN inside the mounted ISO. */
+static ID3D11ShaderResourceView *load_install_bg_from_iso(int *out_w, int *out_h) {
+    if (!g_dev || !psp_iso_is_mounted()) return nullptr;
+
+    uint8_t *src = nullptr;
+    size_t src_len = 0;
+    if (psp_iso_read_file("/PSP_GAME/USRDIR/HIYAMA/INSTALL_BG.BN", &src, &src_len) != 0 ||
+        !src || src_len < 16) {
+        free(src);
+        return nullptr;
+    }
+
+    size_t pos = 0;
+    uint32_t out_size = bpz_read_varint(src, pos, src_len);
+    uint32_t flags = bpz_read_varint(src, pos, src_len);
+    uint32_t win = 1u << (((flags >> 1) & 0xFu) + 8u);
+    if ((win < out_size || (flags & 0x21u) != 1u) && (flags & 0x40u)) {
+        (void)bpz_read_varint(src, pos, src_len);
+    }
+    (void)bpz_read_varint(src, pos, src_len);
+
+    const uint32_t W = 480, H = 272;
+    const uint32_t expected_sz = W * H * 4u;
+    if (out_size < expected_sz || out_size > 2u * 1024u * 1024u) {
+        free(src);
+        return nullptr;
+    }
+
+    std::vector<uint8_t> dst(out_size, 0);
+    uint32_t dpos = 0;
+    while (dpos < out_size && pos < src_len) {
+        uint8_t t0 = src[pos++];
+        uint32_t lit_len = t0 & 0xFu;
+        if (lit_len == 0) lit_len = bpz_read_varint(src, pos, src_len);
+        uint32_t match_cnt = t0 >> 4;
+        if (match_cnt == 0) match_cnt = bpz_read_varint(src, pos, src_len);
+
+        while (lit_len > 0 && dpos < out_size && pos < src_len) {
+            dst[dpos++] = src[pos++];
+            lit_len--;
+        }
+        if (dpos >= out_size) break;
+
+        for (uint32_t m = 0; m < match_cnt && dpos < out_size && pos < src_len; m++) {
+            uint8_t t1 = src[pos++];
+            uint32_t dist_raw = t1 & 0xFu;
+            while ((dist_raw & 1u) == 0 && pos < src_len) {
+                dist_raw = (dist_raw << 7) | src[pos++];
+            }
+            uint32_t dist = (dist_raw >> 1) + 1u;
+            uint32_t mlen = t1 >> 4;
+            if (mlen == 0) mlen = bpz_read_varint(src, pos, src_len);
+            mlen += 1u;
+            if (dist > dpos) { dpos = out_size; break; }
+            if (dpos + mlen > out_size) mlen = out_size - dpos;
+            for (uint32_t k = 0; k < mlen; k++) {
+                dst[dpos] = dst[dpos - dist];
+                dpos++;
+            }
+        }
+    }
+    free(src);
+
+    /* Unswizzle PSP GE 16B x 8-row swizzled 480x272 RGBA8888 */
+    std::vector<uint8_t> rgba(expected_sz, 0);
+    const uint32_t row_blocks = (W * 4u) / 16u; /* 120 */
+    for (uint32_t y = 0; y < H; y++) {
+        uint32_t ty = y >> 3;
+        uint32_t ry = y & 7u;
+        for (uint32_t x = 0; x < W; x++) {
+            uint32_t xb = x * 4u;
+            uint32_t tx = xb >> 4;
+            uint32_t rx = xb & 15u;
+            uint32_t soff = (ty * row_blocks + tx) * 128u + ry * 16u + rx;
+            uint32_t doff = (y * W + x) * 4u;
+            rgba[doff + 0] = dst[soff + 0];
+            rgba[doff + 1] = dst[soff + 1];
+            rgba[doff + 2] = dst[soff + 2];
+            rgba[doff + 3] = 0xFF;
+        }
+    }
+
+    ID3D11Texture2D *tex = nullptr;
+    ID3D11ShaderResourceView *srv = nullptr;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA sd{};
+    sd.pSysMem = rgba.data();
+    sd.SysMemPitch = W * 4u;
+
+    if (SUCCEEDED(g_dev->CreateTexture2D(&td, &sd, &tex))) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = td.Format;
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MipLevels = 1;
+        if (SUCCEEDED(g_dev->CreateShaderResourceView(tex, &srvd, &srv))) {
+            if (out_w) *out_w = (int)W;
+            if (out_h) *out_h = (int)H;
+        }
+        tex->Release();
+    }
+    return srv;
+}
+
 static ID3D11ShaderResourceView *get_tbg_preview_srv(int tbg_id) {
     if (tbg_id < 0 || tbg_id > 202) return nullptr;
     if (g_tbg_preview_id == tbg_id) return g_tbg_preview_srv;
@@ -1561,7 +1769,16 @@ int psp_overlay_init(HWND hwnd, void *d3d_dev, void *d3d_ctx) {
     {
         int bw = 0, bh = 0;
         g_bg_vortex_srv = load_png_srv("extracted_assets/sprites/UI/TITLE_SPACE_VORTEX_BG.png", &bw, &bh);
+        if (!g_bg_vortex_srv) {
+            g_bg_vortex_srv = load_png_srv_from_iso("/PSP_GAME/INSDIR/PIC1.PNG", &bw, &bh);
+            if (!g_bg_vortex_srv) {
+                g_bg_vortex_srv = load_png_srv_from_iso("/PSP_GAME/PIC1.PNG", &bw, &bh);
+            }
+        }
         g_bg_install_srv = load_png_srv("extracted_assets/sprites/UI/INSTALL_BG_deswiz.png", &bw, &bh);
+        if (!g_bg_install_srv) {
+            g_bg_install_srv = load_install_bg_from_iso(&bw, &bh);
+        }
     }
     g_inited = true;
     g_open = false;
