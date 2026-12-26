@@ -874,6 +874,7 @@ static void hle_GetChannelRestLength(void) { psp_ret(0); }
 
 /* ---- sceAtrac3plus ------------------------------------------------------- */
 
+#include "atrac3plus_dec.h"
 #include "atrac_bgm_table.h"
 
 #define MAX_ATRAC_STREAMS 4
@@ -883,6 +884,12 @@ typedef struct {
   uint32_t track_id;
   FILE *file;
   long data_offset;
+  uint8_t *at3_data;
+  uint32_t at3_size;
+  uint16_t block_align;
+  uint32_t frame_idx;
+  uint32_t delay_samples;
+  void *at3_ctx;
   uint32_t total_samples;
   uint8_t channels;
   uint8_t has_loop;
@@ -892,6 +899,137 @@ typedef struct {
   int loop_num; /* -1 = infinite, 0 = no loop, >0 = count */
   int end_flag;
 } AtracStream;
+
+static void atrac_stream_free(AtracStream *s) {
+  if (s->file) {
+    fclose(s->file);
+    s->file = NULL;
+  }
+  if (s->at3_data) {
+    free(s->at3_data);
+    s->at3_data = NULL;
+  }
+  if (s->at3_ctx) {
+    psp_at3p_destroy(s->at3_ctx);
+    s->at3_ctx = NULL;
+  }
+  s->active = 0;
+}
+
+static uint16_t at3_rd16(const uint8_t *p) {
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t at3_rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+
+/* Parse a PSP RIFF/WAVE ATRAC3+ buffer directly from guest RAM.
+ * Returns 1 on success (native decoder initialized), 0 if not a full AT3+ buffer. */
+static int atrac_init_native_from_guest(uint32_t guest_buf, uint32_t guest_size,
+                                        AtracStream *s) {
+  if (!guest_buf || guest_size < 64)
+    return 0;
+
+  uint8_t *raw = (uint8_t *)malloc(guest_size);
+  if (!raw)
+    return 0;
+  const void *direct = psp_mem_ptr(guest_buf, guest_size);
+  if (direct) {
+    memcpy(raw, direct, guest_size);
+  } else {
+    for (uint32_t i = 0; i < guest_size; i++)
+      raw[i] = psp_read8(guest_buf + i);
+  }
+
+  if (memcmp(raw, "RIFF", 4) != 0 || memcmp(raw + 8, "WAVE", 4) != 0) {
+    free(raw);
+    return 0;
+  }
+
+  uint16_t channels = 0;
+  uint16_t block_align = 0;
+  uint32_t total_samples = 0;
+  uint32_t delay_samples = 0;
+  uint8_t has_loop = 0;
+  uint32_t loop_start = 0, loop_end = 0;
+  uint32_t data_off = 0, data_len = 0;
+
+  uint32_t pos = 12;
+  while (pos + 8 <= guest_size) {
+    const uint8_t *ch = raw + pos;
+    uint32_t clen = at3_rd32(ch + 4);
+    uint32_t cbody = pos + 8;
+    if (cbody > guest_size)
+      break;
+    uint32_t avail = guest_size - cbody;
+    uint32_t use_len = clen < avail ? clen : avail;
+
+    if (memcmp(ch, "fmt ", 4) == 0 && use_len >= 16) {
+      channels = at3_rd16(raw + cbody + 2);
+      block_align = at3_rd16(raw + cbody + 12);
+    } else if (memcmp(ch, "fact", 4) == 0 && use_len >= 4) {
+      total_samples = at3_rd32(raw + cbody + 0);
+      if (use_len >= 8)
+        delay_samples = at3_rd32(raw + cbody + 4);
+    } else if (memcmp(ch, "smpl", 4) == 0 && use_len >= 60) {
+      uint32_t nloops = at3_rd32(raw + cbody + 28);
+      if (nloops > 0) {
+        loop_start = at3_rd32(raw + cbody + 36 + 8);
+        loop_end = at3_rd32(raw + cbody + 36 + 12);
+        if (loop_end > loop_start)
+          has_loop = 1;
+      }
+    } else if (memcmp(ch, "data", 4) == 0) {
+      data_off = cbody;
+      data_len = use_len;
+      break;
+    }
+    pos = cbody + ((clen + 1u) & ~1u);
+  }
+
+  if (!data_off || data_len < block_align || block_align == 0 ||
+      (channels != 1 && channels != 2)) {
+    free(raw);
+    return 0;
+  }
+
+  uint8_t *at3_copy = (uint8_t *)malloc(data_len);
+  if (!at3_copy) {
+    free(raw);
+    return 0;
+  }
+  memcpy(at3_copy, raw + data_off, data_len);
+  free(raw);
+
+  void *ctx = psp_at3p_create();
+  if (!ctx) {
+    free(at3_copy);
+    return 0;
+  }
+
+  uint32_t nframes = data_len / block_align;
+  if (total_samples == 0) {
+    total_samples = nframes * 2048u;
+  }
+
+  s->active = 1;
+  s->at3_data = at3_copy;
+  s->at3_size = data_len;
+  s->block_align = block_align;
+  s->frame_idx = 0;
+  s->delay_samples = delay_samples;
+  s->at3_ctx = ctx;
+  s->channels = (uint8_t)channels;
+  s->total_samples = total_samples;
+  s->has_loop = has_loop;
+  s->loop_start_sample = loop_start;
+  s->loop_end_sample = loop_end;
+  s->cur_sample = 0;
+  s->end_flag = 0;
+  return 1;
+}
 
 static AtracStream g_atrac[MAX_ATRAC_STREAMS];
 static CRITICAL_SECTION g_atrac_cs;
@@ -1060,32 +1198,61 @@ static void hle_AtracSetDataAndGetID(void) {
     stream_id = 0;
   }
   AtracStream *s = &g_atrac[stream_id];
-  if (s->file) {
-    fclose(s->file);
-    s->file = NULL;
-  }
+  atrac_stream_free(s);
   memset(s, 0, sizeof(*s));
   s->loop_num = -1;
 
+  /* 1. Native in-memory ATRAC3+ decoding directly from guest RAM (no external WAVs needed!) */
+  if (atrac_init_native_from_guest(buf, size, s)) {
+    const AtracBgmEntry *entry = find_bgm_entry(riff_size, byte80);
+    if (entry) {
+      s->track_id = entry->id;
+      if (entry->has_loop && !s->has_loop) {
+        s->has_loop = 1;
+        s->loop_start_sample = entry->loop_start_sample;
+        s->loop_end_sample = entry->loop_end_sample;
+      }
+      if (entry->total_samples > 0) {
+        s->total_samples = entry->total_samples;
+      }
+    } else if (s->channels == 1) {
+      s->loop_num = 0; /* Mono voice clips do not loop */
+    }
+    if (misc_verbose_logs()) {
+      fprintf(stderr,
+              "audio [AT3+ NATIVE]: stream=%d ch=%u block=%u bytes=%u samples=%u loop=%d [%u..%u]\n",
+              stream_id, s->channels, s->block_align, s->at3_size,
+              s->total_samples, s->has_loop, s->loop_start_sample,
+              s->loop_end_sample);
+    }
+    atrac_unlock();
+    psp_ret(stream_id);
+    return;
+  }
+
+  /* 2. Fallback: external WAV lookup or timed silent stream */
   const AtracBgmEntry *entry = find_bgm_entry(riff_size, byte80);
   const VoiceIndexEntry *ventry =
       entry ? NULL : find_voice_entry(buf, size, riff_size);
   if (entry) {
+    s->active = 1;
+    s->track_id = entry->id;
+    s->file = NULL;
+    s->data_offset = 0;
+    s->total_samples = entry->total_samples;
+    s->channels = 2;
+    s->has_loop = entry->has_loop;
+    s->loop_start_sample = entry->loop_start_sample;
+    s->loop_end_sample = entry->loop_end_sample;
+    s->cur_sample = 0;
+    s->end_flag = 0;
+
     FILE *f = open_bgm_wav(entry->wav_file);
     if (f) {
       long data_off = find_wav_data_offset(f);
       if (data_off >= 0) {
-        s->active = 1;
-        s->track_id = entry->id;
         s->file = f;
         s->data_offset = data_off;
-        s->total_samples = entry->total_samples;
-        s->channels = 2;
-        s->has_loop = entry->has_loop;
-        s->loop_start_sample = entry->loop_start_sample;
-        s->loop_end_sample = entry->loop_end_sample;
-        s->cur_sample = 0;
-        s->end_flag = 0;
         fseek(f, data_off, SEEK_SET);
         if (misc_verbose_logs()) {
           fprintf(stderr,
@@ -1100,10 +1267,24 @@ static void hle_AtracSetDataAndGetID(void) {
         fprintf(stderr, "atrac: Failed to parse WAV header for %s\n",
                 entry->wav_file);
       }
-    } else {
-      fprintf(stderr, "atrac: Could not open WAV file %s\n", entry->wav_file);
+    } else if (misc_verbose_logs()) {
+      fprintf(stderr, "atrac: WAV %s not found -> silent timed stream (%u samples)\n",
+              entry->wav_file, entry->total_samples);
     }
   } else if (ventry) {
+    s->active = 1;
+    s->track_id = ventry->file_num;
+    s->file = NULL;
+    s->data_offset = 0;
+    s->total_samples = ventry->total_samples;
+    s->channels = 1;
+    s->has_loop = 0;
+    s->loop_start_sample = 0;
+    s->loop_end_sample = 0;
+    s->loop_num = 0;
+    s->cur_sample = 0;
+    s->end_flag = 0;
+
     char vrel[128];
     snprintf(vrel, sizeof(vrel), "VOICE_WAV/PART_%02u/VOICE_%05u.wav",
              ventry->part, ventry->file_num);
@@ -1111,18 +1292,8 @@ static void hle_AtracSetDataAndGetID(void) {
     if (f) {
       long data_off = find_wav_data_offset(f);
       if (data_off >= 0) {
-        s->active = 1;
-        s->track_id = ventry->file_num;
         s->file = f;
         s->data_offset = data_off;
-        s->total_samples = ventry->total_samples;
-        s->channels = 1;
-        s->has_loop = 0;
-        s->loop_start_sample = 0;
-        s->loop_end_sample = 0;
-        s->loop_num = 0;
-        s->cur_sample = 0;
-        s->end_flag = 0;
         fseek(f, data_off, SEEK_SET);
         if (misc_verbose_logs()) {
           fprintf(stderr,
@@ -1134,8 +1305,9 @@ static void hle_AtracSetDataAndGetID(void) {
         fclose(f);
         fprintf(stderr, "atrac: Failed to parse WAV header for %s\n", vrel);
       }
-    } else {
-      fprintf(stderr, "atrac: Could not open WAV file %s\n", vrel);
+    } else if (misc_verbose_logs()) {
+      fprintf(stderr, "atrac: WAV %s not found -> silent timed stream (%u samples)\n",
+              vrel, ventry->total_samples);
     }
   } else {
     s->active = 1;
@@ -1177,11 +1349,7 @@ static void hle_AtracReleaseAtracID(void) {
   int id = (int)psp_arg(0);
   atrac_lock();
   if (id >= 0 && id < MAX_ATRAC_STREAMS && g_atrac[id].active) {
-    if (g_atrac[id].file) {
-      fclose(g_atrac[id].file);
-      g_atrac[id].file = NULL;
-    }
-    g_atrac[id].active = 0;
+    atrac_stream_free(&g_atrac[id]);
     if (misc_verbose_logs()) {
       fprintf(stderr, "audio [BGM]: Released stream id=%d\n", id);
     }
@@ -1210,7 +1378,63 @@ static void hle_AtracDecodeData(void) {
   uint32_t remain_frames = 0;
   uint32_t samples_read = 0;
 
-  if (s) {
+  if (s && s->at3_ctx && s->at3_data && s->block_align > 0) {
+    end_flag = 0;
+    const uint32_t req_samples = 2048;
+    uint32_t end_sample = (s->has_loop && s->loop_end_sample > 0)
+                              ? s->loop_end_sample
+                              : s->total_samples;
+    uint32_t total_frames = s->at3_size / s->block_align;
+
+    if (s->cur_sample >= end_sample || s->frame_idx >= total_frames) {
+      if (s->loop_num != 0 && s->has_loop && total_frames > 0) {
+        if (s->loop_num > 0)
+          s->loop_num--;
+        s->cur_sample = s->loop_start_sample;
+        s->frame_idx = (s->loop_start_sample + s->delay_samples) / req_samples;
+        if (s->frame_idx >= total_frames)
+          s->frame_idx = 0;
+      } else {
+        end_flag = 1;
+      }
+    }
+
+    if (!end_flag && s->frame_idx < total_frames) {
+      int ch_out = 0;
+      const int16_t *pcm = NULL;
+      const uint8_t *frame_ptr =
+          s->at3_data + (size_t)s->frame_idx * s->block_align;
+      if (psp_at3p_decode(s->at3_ctx, frame_ptr, (int)s->block_align, &ch_out,
+                          &pcm) == 0 &&
+          pcm) {
+        int16_t *dst_stereo = (int16_t *)pcm_buf;
+        if (ch_out == 1) {
+          for (int i = 0; i < 2048; i++) {
+            dst_stereo[i * 2] = pcm[i];
+            dst_stereo[i * 2 + 1] = pcm[i];
+          }
+        } else {
+          memcpy(pcm_buf, pcm, 8192);
+        }
+      }
+      s->frame_idx++;
+      s->cur_sample += req_samples;
+      samples_read = req_samples;
+
+      if ((s->cur_sample >= end_sample || s->frame_idx >= total_frames) &&
+          (s->loop_num == 0 || !s->has_loop)) {
+        end_flag = 1;
+      }
+    }
+
+    if (!end_flag && s->total_samples > s->cur_sample) {
+      remain_frames =
+          (s->total_samples - s->cur_sample + req_samples - 1) / req_samples;
+    } else {
+      remain_frames = 0;
+    }
+    s->end_flag = end_flag;
+  } else if (s) {
     end_flag = 0;
     const uint32_t req_samples =
         2048; /* ATRAC3+ standard frame is 2048 samples */
@@ -1223,9 +1447,11 @@ static void hle_AtracDecodeData(void) {
       if (s->cur_sample >= end_sample) {
         if (s->loop_num != 0 && s->has_loop) {
           s->cur_sample = s->loop_start_sample;
-          fseek(s->file,
-                s->data_offset + (long)s->loop_start_sample * bytes_per_sample,
-                SEEK_SET);
+          if (s->file) {
+            fseek(s->file,
+                  s->data_offset + (long)s->loop_start_sample * bytes_per_sample,
+                  SEEK_SET);
+          }
         } else {
           end_flag = 1;
           break;
@@ -1256,9 +1482,11 @@ static void hle_AtracDecodeData(void) {
       if (n == 0) {
         if (s->loop_num != 0 && s->has_loop) {
           s->cur_sample = s->loop_start_sample;
-          fseek(s->file,
-                s->data_offset + (long)s->loop_start_sample * bytes_per_sample,
-                SEEK_SET);
+          if (s->file) {
+            fseek(s->file,
+                  s->data_offset + (long)s->loop_start_sample * bytes_per_sample,
+                  SEEK_SET);
+          }
         } else {
           end_flag = 1;
           break;
@@ -1381,11 +1609,7 @@ void psp_misc_reset(void) {
   g_audio_blocks = 0;
   atrac_lock();
   for (int i = 0; i < MAX_ATRAC_STREAMS; i++) {
-    if (g_atrac[i].file) {
-      fclose(g_atrac[i].file);
-      g_atrac[i].file = NULL;
-    }
-    g_atrac[i].active = 0;
+    atrac_stream_free(&g_atrac[i]);
   }
   atrac_unlock();
 }

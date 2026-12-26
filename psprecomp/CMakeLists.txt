@@ -60,10 +60,21 @@ add_library(psprecomp STATIC
     src/hle/iofilemgr.c
     src/hle/iso_fs.c
     src/hle/pgd.c
+    src/hle/atrac3plus_dec.cpp
     src/hle/misc.c
     src/hle/savedata.c
     src/hle/savedata_crypto.c
     src/hle/mpeg.c
+    ../deps/maiatrac3plus/src/MaiAT3PlusCoreDecoder.cpp
+    ../deps/maiatrac3plus/src/MaiAT3PlusCoreDecoder_DecFunc.cpp
+    ../deps/maiatrac3plus/src/MaiAT3PlusCoreDecoder_StaticData.cpp
+    ../deps/maiatrac3plus/src/MaiAT3PlusCoreDecoder_SubFunc.cpp
+    ../deps/maiatrac3plus/src/MaiAT3PlusFrameDecoder.cpp
+    ../deps/maiatrac3plus/src/base/Heap_Alloc0.cc
+    ../deps/maiatrac3plus/src/base/MaiBitReader.cc
+    ../deps/maiatrac3plus/src/base/MaiCriticalSection.cc
+    ../deps/maiatrac3plus/src/base/MaiQueue0.cc
+    ../deps/maiatrac3plus/src/base/Mai_mem.cc
     ../deps/imgui/imgui.cpp
     ../deps/imgui/imgui_draw.cpp
     ../deps/imgui/imgui_tables.cpp
@@ -80,6 +91,8 @@ target_include_directories(psprecomp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/imgui
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/imgui/backends
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/openh264/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deps/maiatrac3plus/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deps/maiatrac3plus/include/SUB
 )
 
 # Runtime VFPU helpers use libm on Unix; propagate it to static-library users.

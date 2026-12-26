@@ -6,6 +6,7 @@
 
 #include "psprecomp/hle.h"
 #include "psprecomp/iso_fs.h"
+#include "atrac3plus_dec.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,65 @@ static uint32_t g_atrac_pts = 0;
 #define PMF_STREAM_CAP (2 * 1024 * 1024)
 static uint8_t *g_pmf_stream_buf = NULL;
 static int g_pmf_stream_len = 0;
+
+#define PMF_AT3_CAP (256 * 1024)
+#define PMF_PCM_CAP (2 * 1024 * 1024)
+static void    *g_pmf_at3_ctx = NULL;
+static uint8_t *g_pmf_at3_buf = NULL;
+static int      g_pmf_at3_len = 0;
+static uint8_t *g_pmf_pcm_buf = NULL;
+static int      g_pmf_pcm_len = 0;
+
+static void pmf_decode_pending_atrac(void) {
+  if (!g_pmf_at3_buf || g_pmf_at3_len < 8 || !g_pmf_pcm_buf)
+    return;
+  if (!g_pmf_at3_ctx) {
+    g_pmf_at3_ctx = psp_at3p_create();
+    if (!g_pmf_at3_ctx)
+      return;
+  }
+  int off = 0;
+  while (off + 8 <= g_pmf_at3_len) {
+    if (g_pmf_at3_buf[off] != 0x0F || g_pmf_at3_buf[off + 1] != 0xD0) {
+      off++;
+      continue;
+    }
+    int frame_bytes =
+        (((g_pmf_at3_buf[off + 2] & 0x03) << 8) | g_pmf_at3_buf[off + 3]) * 8 + 8;
+    if (frame_bytes <= 0 || frame_bytes > 4096) {
+      off += 2;
+      continue;
+    }
+    if (off + 8 + frame_bytes > g_pmf_at3_len) {
+      break;
+    }
+    int ch = 0;
+    const int16_t *pcm = NULL;
+    if (psp_at3p_decode(g_pmf_at3_ctx, g_pmf_at3_buf + off + 8, frame_bytes,
+                        &ch, &pcm) == 0 &&
+        pcm && g_pmf_pcm_len + 8192 <= PMF_PCM_CAP) {
+      if (ch == 1) {
+        int16_t *dst = (int16_t *)(g_pmf_pcm_buf + g_pmf_pcm_len);
+        for (int i = 0; i < 2048; i++) {
+          dst[i * 2] = pcm[i];
+          dst[i * 2 + 1] = pcm[i];
+        }
+      } else {
+        memcpy(g_pmf_pcm_buf + g_pmf_pcm_len, pcm, 8192);
+      }
+      g_pmf_pcm_len += 8192;
+    }
+    off += 8 + frame_bytes;
+  }
+  if (off > 0) {
+    if (off < g_pmf_at3_len) {
+      memmove(g_pmf_at3_buf, g_pmf_at3_buf + off, (size_t)(g_pmf_at3_len - off));
+      g_pmf_at3_len -= off;
+    } else {
+      g_pmf_at3_len = 0;
+    }
+  }
+}
 
 static int pmf_open(void) {
   if (g_pmf_fp)
@@ -94,6 +154,16 @@ static int pmf_open(void) {
     g_pmf_stream_buf = (uint8_t *)malloc(PMF_STREAM_CAP);
     g_pmf_stream_len = 0;
   }
+  if (!g_pmf_at3_buf) {
+    g_pmf_at3_buf = (uint8_t *)malloc(PMF_AT3_CAP);
+    g_pmf_at3_len = 0;
+  }
+  if (!g_pmf_pcm_buf) {
+    g_pmf_pcm_buf = (uint8_t *)malloc(PMF_PCM_CAP);
+    g_pmf_pcm_len = 0;
+  }
+  g_pmf_at3_len = 0;
+  g_pmf_pcm_len = 0;
   fprintf(stderr, "video [PMF]: Opened PMF stream offset=%u, size=%u\n",
           g_pmf_offset, g_pmf_size);
 
@@ -192,6 +262,20 @@ static void pmf_cleanup(void) {
     g_pmf_stream_buf = NULL;
     g_pmf_stream_len = 0;
   }
+  if (g_pmf_at3_buf) {
+    free(g_pmf_at3_buf);
+    g_pmf_at3_buf = NULL;
+    g_pmf_at3_len = 0;
+  }
+  if (g_pmf_pcm_buf) {
+    free(g_pmf_pcm_buf);
+    g_pmf_pcm_buf = NULL;
+    g_pmf_pcm_len = 0;
+  }
+  if (g_pmf_at3_ctx) {
+    psp_at3p_destroy(g_pmf_at3_ctx);
+    g_pmf_at3_ctx = NULL;
+  }
   g_pmf_pos = 0;
   g_pmf_size = 0;
   if (g_pmf_audio_data) {
@@ -251,6 +335,23 @@ static void pmf_demux_more(void) {
             g_pmf_pos -= 2048;
             _fseeki64(g_pmf_fp, g_pmf_base_off + (int64_t)g_pmf_offset + (int64_t)g_pmf_pos, SEEK_SET);
             return;
+          }
+        }
+      } else if (stream_id == 0xBD && g_pmf_at3_buf) {
+        int pes_hdr_len = (pes_len >= 3) ? (3 + packet[idx + 8]) : 3;
+        int data_start = idx + 6 + pes_hdr_len;
+        int data_len = (pes_len > pes_hdr_len) ? ((int)pes_len - pes_hdr_len)
+                                               : (2048 - data_start);
+        if (data_start + data_len > 2048)
+          data_len = 2048 - data_start;
+        /* Substream 0x00 = PSP ATRAC3+ audio; skip 4-byte substream header */
+        if (data_len > 4 && packet[data_start] == 0x00) {
+          int pay_len = data_len - 4;
+          if (g_pmf_at3_len + pay_len <= PMF_AT3_CAP) {
+            memcpy(g_pmf_at3_buf + g_pmf_at3_len, packet + data_start + 4,
+                   (size_t)pay_len);
+            g_pmf_at3_len += pay_len;
+            pmf_decode_pending_atrac();
           }
         }
       }
@@ -888,7 +989,20 @@ static void hle_MpegAtracDecode(void) {
   if (bufferPtr) {
     uint8_t *p = (uint8_t *)psp_mem_ptr(bufferPtr, 8192);
     if (p) {
-      if (g_pmf_audio_data && g_pmf_audio_pos < g_pmf_audio_len) {
+      if (g_pmf_pcm_buf && g_pmf_pcm_len > 0) {
+        int to_copy = g_pmf_pcm_len < 8192 ? g_pmf_pcm_len : 8192;
+        memcpy(p, g_pmf_pcm_buf, (size_t)to_copy);
+        if (to_copy < g_pmf_pcm_len) {
+          memmove(g_pmf_pcm_buf, g_pmf_pcm_buf + to_copy,
+                  (size_t)(g_pmf_pcm_len - to_copy));
+          g_pmf_pcm_len -= to_copy;
+        } else {
+          g_pmf_pcm_len = 0;
+        }
+        if (to_copy < 8192) {
+          memset(p + to_copy, 0, (size_t)(8192 - to_copy));
+        }
+      } else if (g_pmf_audio_data && g_pmf_audio_pos < g_pmf_audio_len) {
         size_t avail = g_pmf_audio_len - g_pmf_audio_pos;
         size_t to_copy = avail < 8192 ? avail : 8192;
         memcpy(p, g_pmf_audio_data + g_pmf_audio_pos, to_copy);
