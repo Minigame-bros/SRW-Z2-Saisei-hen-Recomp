@@ -1,0 +1,43 @@
+# Build artifacts
+build/
+out/
+dist/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.map
+*.log
+*.ppm
+
+# Copyrighted game data & user dumps (NEVER commit!)
+*.iso
+*.cso
+*.pbp
+*.elf
+*.prx
+extracted_iso/
+extracted_assets/
+ppsspp_win/
+recompiled_c/
+keys/
+save/
+portable.txt
+
+# Local user config & runtime dumps
+/srwz2_pc.ini
+sandbox_presets.dat
+play_log*.txt
+mods/lang/dump_text.tsv
+mods/hd_tex/dump/
+
+# IDE & OS
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+.DS_Store
